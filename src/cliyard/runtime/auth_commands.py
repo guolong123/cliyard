@@ -173,7 +173,8 @@ def add_auth_commands(
         for nm, flds in profiles.items():
             m = "* " if nm == current_name else "  "
             ep = flds.get("endpoint", "-")
-            tk = (flds.get("token", "")[:20] + "...") if flds.get("token") else "-"
+            # Never echo token material (not even a prefix): only whether set.
+            tk = "set" if flds.get("token") else "-"
             exp = flds.get("expires_at")
             exs = f"{int(exp) - int(time.time()) // 3600}h" if exp else "never"
             table.add_row(f"{m}{nm}", ep, tk, exs)

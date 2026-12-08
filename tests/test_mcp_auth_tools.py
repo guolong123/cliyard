@@ -169,7 +169,9 @@ def test_call_tool_auth_add_and_status(isolated_credentials):
     status = _call(ex, "auth.status", {})
     assert status.is_error is False
     assert "demo" in _text(status)
-    assert "my-token" in _text(status)
+    # Token material is never echoed, only its presence.
+    assert "my-token" not in _text(status)
+    assert "set" in _text(status)
 
 
 def test_call_tool_auth_switch_and_rm(isolated_credentials):
