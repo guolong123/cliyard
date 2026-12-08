@@ -6,6 +6,7 @@ so multi-CLI machines don't leak tokens or cross-contaminate base_url.
 
 from __future__ import annotations
 
+import os
 from unittest.mock import MagicMock
 
 import click.testing
@@ -205,7 +206,9 @@ class TestGeneratedCli:
 
         assert result.exit_code == 0
         assert "jenkins" in result.output
-        assert "JEN" in result.output
+        # Token material is never echoed, only its presence.
+        assert "JEN" not in result.output
+        assert "set" in result.output
         assert "ketacli" not in result.output
         assert "KETA_TOKEN" not in result.output
 
@@ -247,3 +250,27 @@ class TestGeneratedCli:
 
         assert result.exit_code == 0
         assert http_mock == ["https://httpbin.org/repos"]
+
+
+class TestAtomicWrites:
+    def test_save_leaves_no_temp_files(self, tmp_path):
+        save_profile("a", {"endpoint": "https://a.example"}, service="ketacli")
+        leftovers = [p for p in os.listdir(tmp_path) if p.startswith(".credentials-")]
+        assert leftovers == []
+
+    def test_concurrent_saves_keep_all_profiles(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        names = [f"p{i}" for i in range(16)]
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(
+                pool.map(
+                    lambda n: save_profile(
+                        n, {"endpoint": f"https://{n}.example"}, service="ketacli"
+                    ),
+                    names,
+                )
+            )
+
+        assert set(names) <= set(list_profiles(service="ketacli"))

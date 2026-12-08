@@ -32,14 +32,41 @@ whatever service reads them, and are transparently migrated into the new
 from __future__ import annotations
 
 import os
+import tempfile
 import time
+from contextlib import contextmanager
 
 import yaml
+
+try:  # POSIX only; elsewhere the atomic write still prevents torn files.
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None
 
 CLIYARD_DIR = os.path.expanduser("~/.cliyard")
 CREDENTIALS_PATH = os.path.join(CLIYARD_DIR, "credentials.yaml")
 
 DEFAULT_SERVICE = "default"
+
+
+@contextmanager
+def _locked():
+    """Cross-process lock around read-modify-write of the credentials file.
+
+    Multiple cliyard processes (CLI + MCP server) share the same file; without
+    the lock, concurrent ``load -> modify -> save`` cycles lose profiles.
+    """
+    if fcntl is None:  # pragma: no cover - non-POSIX
+        yield
+        return
+    os.makedirs(CLIYARD_DIR, exist_ok=True)
+    lock_path = os.path.join(CLIYARD_DIR, "credentials.lock")
+    with open(lock_path, "a+") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 def _load_raw() -> dict:
@@ -54,10 +81,25 @@ def _load_raw() -> dict:
 
 
 def _save(raw: dict) -> None:
-    """Atomic write of raw dict to credentials file."""
+    """Atomic write of raw dict to credentials file.
+
+    Writes a sibling temp file first, then ``os.replace`` so readers never see
+    a truncated file even if the process dies mid-write.
+    """
     os.makedirs(CLIYARD_DIR, exist_ok=True)
-    with open(CREDENTIALS_PATH, "w") as f:
-        yaml.dump(raw, f)
+    fd, tmp = tempfile.mkstemp(prefix=".credentials-", suffix=".tmp", dir=CLIYARD_DIR)
+    try:
+        with os.fdopen(fd, "w") as f:
+            yaml.dump(raw, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, CREDENTIALS_PATH)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _service_block(raw: dict, service: str) -> dict:
@@ -195,75 +237,78 @@ def save_profile(
     >= 1e11) so that :func:`get_profile` can compare it with ``time.time()``
     consistently regardless of which source produced the value.
     """
-    raw = _load_raw()
-    services, raw = _ensure_services(raw, service)
-    block = services.get(service)
-    if not isinstance(block, dict):
-        block = {}
-    if "profiles" not in block:
-        block["profiles"] = {}
-    if name not in block["profiles"]:
-        block["profiles"][name] = {}
-    block["profiles"][name].update(fields)
+    with _locked():
+        raw = _load_raw()
+        services, raw = _ensure_services(raw, service)
+        block = services.get(service)
+        if not isinstance(block, dict):
+            block = {}
+        if "profiles" not in block:
+            block["profiles"] = {}
+        if name not in block["profiles"]:
+            block["profiles"][name] = {}
+        block["profiles"][name].update(fields)
 
-    # Normalise expires_at to Unix seconds so get_profile() can compare
-    # with time.time() regardless of the source unit (seconds or ms).
-    raw_expires = block["profiles"][name].get("expires_at")
-    if raw_expires is not None:
-        try:
-            val = int(raw_expires)
-            if val >= 100_000_000_000:  # milliseconds → seconds
-                val //= 1000
-            block["profiles"][name]["expires_at"] = val
-        except (ValueError, TypeError):
-            block["profiles"][name].pop("expires_at", None)
+        # Normalise expires_at to Unix seconds so get_profile() can compare
+        # with time.time() regardless of the source unit (seconds or ms).
+        raw_expires = block["profiles"][name].get("expires_at")
+        if raw_expires is not None:
+            try:
+                val = int(raw_expires)
+                if val >= 100_000_000_000:  # milliseconds → seconds
+                    val //= 1000
+                block["profiles"][name]["expires_at"] = val
+            except (ValueError, TypeError):
+                block["profiles"][name].pop("expires_at", None)
 
-    if set_current:
-        block["current"] = name
-    services[service] = block
-    raw["services"] = services
-    _save(raw)
+        if set_current:
+            block["current"] = name
+        services[service] = block
+        raw["services"] = services
+        _save(raw)
 
 
 def delete_profile(name: str, service: str = DEFAULT_SERVICE) -> None:
     """Delete a profile. If it was current, reset current."""
-    raw = _load_raw()
-    if not isinstance(raw.get("services"), dict):
-        # Legacy flat file: operate in place without migrating
-        raw.get("profiles", {}).pop(name, None)
-        if raw.get("current") == name:
-            raw.pop("current", None)
-            if raw.get("profiles"):
-                raw["current"] = next(iter(raw["profiles"]))
+    with _locked():
+        raw = _load_raw()
+        if not isinstance(raw.get("services"), dict):
+            # Legacy flat file: operate in place without migrating
+            raw.get("profiles", {}).pop(name, None)
+            if raw.get("current") == name:
+                raw.pop("current", None)
+                if raw.get("profiles"):
+                    raw["current"] = next(iter(raw["profiles"]))
+            _save(raw)
+            return
+        block = raw["services"].get(service)
+        if not isinstance(block, dict):
+            return
+        block.get("profiles", {}).pop(name, None)
+        if block.get("current") == name:
+            block.pop("current", None)
+            if block.get("profiles"):
+                block["current"] = next(iter(block["profiles"]))
+        raw["services"][service] = block
         _save(raw)
-        return
-    block = raw["services"].get(service)
-    if not isinstance(block, dict):
-        return
-    block.get("profiles", {}).pop(name, None)
-    if block.get("current") == name:
-        block.pop("current", None)
-        if block.get("profiles"):
-            block["current"] = next(iter(block["profiles"]))
-    raw["services"][service] = block
-    _save(raw)
 
 
 def switch_profile(name: str, service: str = DEFAULT_SERVICE) -> bool:
     """Switch the ``current`` pointer of a service. Returns False if absent."""
-    profiles = list_profiles(service)
-    if name not in profiles:
-        return False
-    raw = _load_raw()
-    services, raw = _ensure_services(raw, service)
-    block = services.get(service)
-    if not isinstance(block, dict):
-        block = {}
-    block["current"] = name
-    services[service] = block
-    raw["services"] = services
-    _save(raw)
-    return True
+    with _locked():
+        profiles = list_profiles(service)
+        if name not in profiles:
+            return False
+        raw = _load_raw()
+        services, raw = _ensure_services(raw, service)
+        block = services.get(service)
+        if not isinstance(block, dict):
+            block = {}
+        block["current"] = name
+        services[service] = block
+        raw["services"] = services
+        _save(raw)
+        return True
 
 
 # ---------------------------------------------------------------------------
