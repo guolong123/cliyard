@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.24.0 (BREAKING)
+
+### Breaking changes
+- **移除顶层 `--server` / `-s` 全局选项**：它只改地址不改 token，容易连错环境。
+  `mcp` 子命令自己的 `--server` 保留（MCP 服务后端配置）。地址仍可通过
+  `<SERVICE>_SERVER` / `CLIYARD_SERVER` 环境变量或
+  `create_cli(base_url_override=...)` 指定。
+
+### Features
+- **通用 `--auth NAME`**：从 `~/.cliyard/credentials.yaml` 选择同名 profile 的
+  endpoint 与 token，进程内生效且不修改磁盘 `current` 指针。
+  `run_with_spec` 自动预扫描（任意位置），`create_cli(auth_profile=...)` 供直接
+  调用 create_cli 的下游使用；profile 不存在时报错并列出可用名称。
+- `credentials.set_runtime_profile` / `get_runtime_profile` /
+  `clear_runtime_profiles`：进程级 profile 覆盖 API。
+
 ## 0.23.0
 
 ### Features
