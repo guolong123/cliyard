@@ -41,6 +41,29 @@ CREDENTIALS_PATH = os.path.join(CLIYARD_DIR, "credentials.yaml")
 
 DEFAULT_SERVICE = "default"
 
+# Process-wide profile override (e.g. the CLI ``--auth <name>`` option).
+# Never persisted: a restart falls back to the on-disk ``current`` pointer.
+_RUNTIME_PROFILES: dict[str, dict] = {}
+
+
+def set_runtime_profile(service: str, profile: dict | None) -> None:
+    """Point *service* at *profile* for this process (``None`` clears it)."""
+    if profile is None:
+        _RUNTIME_PROFILES.pop(service, None)
+    else:
+        _RUNTIME_PROFILES[service] = dict(profile)
+
+
+def get_runtime_profile(service: str) -> dict | None:
+    """Return the process-wide override for *service*, if any."""
+    profile = _RUNTIME_PROFILES.get(service)
+    return dict(profile) if profile else None
+
+
+def clear_runtime_profiles() -> None:
+    """Drop every process-wide profile override."""
+    _RUNTIME_PROFILES.clear()
+
 
 def _load_raw() -> dict:
     """Load raw YAML, returning empty dict on failure."""
@@ -173,6 +196,10 @@ def get_current_profile(service: str = DEFAULT_SERVICE) -> dict | None:
     raw = _load_raw()
     if service == DEFAULT_SERVICE:
         service = _resolve_current_service(raw)
+    runtime = get_runtime_profile(service)
+    if runtime:
+        runtime["_name"] = runtime.get("_name") or "runtime"
+        return runtime
     block = _service_block(raw, service)
     name = block.get("current")
     if not name:

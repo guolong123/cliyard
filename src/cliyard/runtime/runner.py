@@ -72,10 +72,41 @@ def extract_server_override(argv: list[str]) -> tuple[list[str], str | None]:
     return out, server
 
 
+def extract_auth_override(argv: list[str]) -> tuple[list[str], str | None]:
+    """Extract ``--auth NAME`` from *argv* (any position).
+
+    Both ``--auth NAME`` and ``--auth=NAME`` forms are supported.  The matched
+    arguments are removed from the returned argv so Click never sees them.
+    No short flag is claimed: ``-a`` is a common sub-command option alias in
+    downstream CLIs and must not be hijacked by the global runner.
+
+    Returns:
+        ``(cleaned_argv, profile_name)`` — ``profile_name`` is ``None`` when
+        no override was present.
+    """
+    out: list[str] = []
+    auth: str | None = None
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--auth" and i + 1 < len(argv):
+            auth = argv[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--auth="):
+            auth = arg.split("=", 1)[1]
+            i += 1
+            continue
+        out.append(arg)
+        i += 1
+    return out, auth
+
+
 def create_cli(
     spec_dir: str,
     version: str | None = None,
     base_url_override: str | None = None,
+    auth_profile: str | None = None,
 ) -> click.Group:
     """Load a cliyard service spec and build a Click CLI group.
 
@@ -91,6 +122,9 @@ def create_cli(
         base_url_override: Optional base_url that takes precedence over the
             saved profile and the spec's default server (also honored by the
             ``<SERVICE>_SERVER`` / ``CLIYARD_SERVER`` env vars).
+        auth_profile: Optional saved credential profile name (``auth add -n
+            <name>``).  Its endpoint and token are used for this process
+            without touching the on-disk ``current`` pointer.
 
     Returns:
         ``click.Group`` with resource commands ready to run.
@@ -110,6 +144,23 @@ def create_cli(
     default_server_name: str = service.get("_default_server", "")
     auth_spec: dict[str, Any] | None = service.get("auth")
     service_id: str = auth_spec.get("id", service_name) if auth_spec else service_name
+
+    if auth_profile:
+        from cliyard.client.credentials import (
+            get_profile,
+            list_profiles,
+            set_runtime_profile,
+        )
+
+        profile = get_profile(auth_profile, service=service_id)
+        if not profile:
+            available = ", ".join(sorted(list_profiles(service_id))) or "none"
+            raise click.ClickException(
+                f"Unknown auth profile {auth_profile!r} (available: {available})"
+            )
+        profile = dict(profile)
+        profile["_name"] = auth_profile
+        set_runtime_profile(service_id, profile)
 
     # Get the default server config (base_url may come from saved credentials)
     default_server: dict[str, Any] = {}
@@ -166,14 +217,20 @@ def create_cli(
 
     cli = LabeledGroup(name=service_name, help=description)
 
-    # Runtime --server/-s override: parsed natively by Click so it shows in
-    # --help and works without any entry-point wiring in downstream CLIs.
+    # --auth selects a saved credential profile (endpoint + token) for this
+    # process.  run_with_spec extracts it from argv before create_cli; the
+    # option is declared here so it shows in --help.
     cli.params.append(
         click.Option(
-            ["--server", "-s"],
+            ["--auth"],
             default=None,
-            metavar="URL",
-            help="Override server base URL (default: $CLIYARD_SERVER or spec base_url)",
+            metavar="NAME",
+            expose_value=False,
+            callback=lambda ctx, param, value: None,
+            help=(
+                "Use a saved credential profile (auth add -n <name>) "
+                "for endpoint and token"
+            ),
         )
     )
     cli.params.append(
@@ -191,10 +248,8 @@ def create_cli(
 
     @click.pass_context
     def _root_callback(
-        ctx: click.Context, server: str | None, max_output_chars: int | None
+        ctx: click.Context, max_output_chars: int | None
     ) -> None:
-        if server:
-            ctx.ensure_object(dict)["server"] = server
         if max_output_chars is not None:
             ctx.ensure_object(dict)["max_output_chars"] = max_output_chars
 
@@ -514,8 +569,12 @@ def run_with_spec(spec_dir: str) -> NoReturn:
         >>> from cliyard.runtime import run_with_spec
         >>> sys.exit(run_with_spec("tests/fixtures/spec-dir"))
     """
+    argv, auth_profile = extract_auth_override(sys.argv[1:])
+    if auth_profile is not None:
+        sys.argv = [sys.argv[0]] + argv
+
     try:
-        cli = create_cli(spec_dir)
+        cli = create_cli(spec_dir, auth_profile=auth_profile)
     except Exception as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(1)
